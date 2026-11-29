@@ -979,7 +979,15 @@ public partial class MainWindow : MicaWindow
                 }
             }
 
-            // Don't check media/volume: WndProc() already handles media and volume keys, so it's redundant and can cause triggers even on rebound keys.
+            // Replace the native Windows volume OSD: swallow the volume keys so the shell never
+            // sees them (and never shows its own flyout), then change the volume ourselves.
+            if ((vkCode == VK_VOLUME_UP || vkCode == VK_VOLUME_DOWN || vkCode == VK_VOLUME_MUTE)
+                && TryHandleVolumeKey(vkCode, isKeyDown))
+            {
+                return 1;
+            }
+
+            // Don't check media keys: WndProc() already handles them, so it's redundant and can cause triggers even on rebound keys.
 
             if (SettingsManager.Current.LockKeysEnabled
                 && !FullscreenDetector.IsFullscreenApplicationRunning()
@@ -1008,6 +1016,62 @@ public partial class MainWindow : MicaWindow
             }
         }
         return CallNextHookEx(_hookId, nCode, wParam, lParam);
+    }
+
+    /// <summary>
+    /// Handles a volume key from the keyboard hook instead of letting it reach the shell.
+    /// Returns false (key passes through to Windows) when the volume flyout is off,
+    /// a fullscreen app is running, or the audio device isn't available.
+    /// </summary>
+    private bool TryHandleVolumeKey(int vkCode, bool isKeyDown)
+    {
+        if (!SettingsManager.Current.VolumeControlEnabled
+            || volumeMixerWindow?.ViewModel is not { } vm
+            || FullscreenDetector.IsFullscreenApplicationRunning())
+            return false;
+
+        // key up: swallow it as well so the shell doesn't get a dangling release
+        if (!isKeyDown)
+            return true;
+
+        try
+        {
+            vm.SyncMasterFromDevice();
+
+            if (vkCode == VK_VOLUME_MUTE)
+            {
+                vm.IsMasterMuted = !vm.IsMasterMuted;
+            }
+            else
+            {
+                // same 2% steps as Windows, snapped to the grid
+                const float step = 0.02f;
+                float delta = vkCode == VK_VOLUME_UP ? step : -step;
+                float target = MathF.Round((vm.MasterVolume + delta) / step) * step;
+                if (!vm.TryAdjustMasterVolume(target - vm.MasterVolume))
+                    return false;
+
+                // like Windows, any volume key unmutes (unless we hit 0)
+                if (vm.MasterVolume > 0f)
+                    vm.IsMasterMuted = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn(ex, "Failed to change volume from hook, passing key to Windows");
+            return false;
+        }
+
+        // keep the hook callback fast: show the flyouts after returning
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!SettingsManager.Current.MediaFlyoutVolumeKeysExcluded)
+                TryShowMediaFlyoutDebounced();
+
+            ShowVolumeFlyout();
+        });
+
+        return true;
     }
 
     // show the media flyout with debounce
